@@ -78,39 +78,50 @@ function M.strip_and_extract_json_comments(raw_text, comment_prefix)
     end
 
     if not matched_full then
-      local in_str = false
-      local escaped = false
+      -- Fast-path: check if any comment prefix even appears anywhere on this line
+      local has_any_prefix = false
+      for _, p in ipairs(prefixes) do
+        if line:find(p, 1, true) ~= nil then
+          has_any_prefix = true
+          break
+        end
+      end
+
       local comment_start = nil
-      local len = #line
-      local i = 1
-      while i <= len do
-        local ch = line:sub(i, i)
-        if in_str then
-          if escaped then
-            escaped = false
-          elseif ch == "\\" then
-            escaped = true
-          elseif ch == '"' then
-            in_str = false
-          end
-          i = i + 1
-        else
-          if ch == '"' then
-            in_str = true
+      if has_any_prefix then
+        local in_str = false
+        local escaped = false
+        local len = #line
+        local i = 1
+        while i <= len do
+          local b = string.byte(line, i)
+          if in_str then
+            if escaped then
+              escaped = false
+            elseif b == 92 then -- '\\'
+              escaped = true
+            elseif b == 34 then -- '"'
+              in_str = false
+            end
             i = i + 1
           else
-            local found_p = nil
-            for _, p in ipairs(prefixes) do
-              if line:sub(i, i + #p - 1) == p then
-                found_p = p
+            if b == 34 then -- '"'
+              in_str = true
+              i = i + 1
+            else
+              local found_p = nil
+              for _, p in ipairs(prefixes) do
+                if line:sub(i, i + #p - 1) == p then
+                  found_p = p
+                  break
+                end
+              end
+              if found_p then
+                comment_start = i
                 break
               end
+              i = i + 1
             end
-            if found_p then
-              comment_start = i
-              break
-            end
-            i = i + 1
           end
         end
       end
@@ -156,6 +167,15 @@ end
 
 --- Compare two flattened column names using source appearance order and keeping nested map siblings grouped
 local function make_col_comparator(key_order, seen_order)
+  local parts_cache = {}
+  local function get_parts(k)
+    local p = parts_cache[k]
+    if not p then
+      p = vim.split(k, ".", { plain = true })
+      parts_cache[k] = p
+    end
+    return p
+  end
   return function(a, b)
     if a == b then
       return false
@@ -163,8 +183,8 @@ local function make_col_comparator(key_order, seen_order)
     if a == "_key" then return true end
     if b == "_key" then return false end
 
-    local a_parts = vim.split(a, ".", { plain = true })
-    local b_parts = vim.split(b, ".", { plain = true })
+    local a_parts = get_parts(a)
+    local b_parts = get_parts(b)
     local min_len = math.min(#a_parts, #b_parts)
 
     for i = 1, min_len do
@@ -202,7 +222,7 @@ local function encode_json_ordered(val, key_order)
   elseif type(val) == "boolean" or type(val) == "number" then
     return tostring(val)
   elseif type(val) == "string" then
-    local ok, s = pcall(vim.fn.json_encode, val)
+    local ok, s = pcall(vim.json.encode, val)
     return ok and s or ('"' .. val:gsub('\\', '\\\\'):gsub('"', '\\"') .. '"')
   elseif type(val) == "table" then
     if next(val) == nil then

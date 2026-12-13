@@ -590,30 +590,38 @@ function M.refresh_record_card(session)
   end
   local row_obj = session.visible_rows and session.visible_rows[session.cur_row - session.top_row + 1]
   local rowid = row_obj and row_obj.rowid or session.cur_row
-  local cells = (row_obj and row_obj.cells) or {}
+  local edit_cnt = session.edit_count or 0
+  local total_lines = session.num_cols + 3
 
-  local lines = {
-    string.format(" 🗂 Vertical Record Card — Row #%d (%d Columns)", rowid, session.num_cols),
-    " [<CR>/e] Edit Field   [/] Search Field Name   [q/K] Close Split",
-    string.rep("─", 56),
-  }
+  -- Fast-path: when moving horizontally (`h`/`l`) on the same unmodified row, only update the cursor highlight
+  if session._record_card_rowid ~= rowid or session._record_card_edit_count ~= edit_cnt or vim.api.nvim_buf_line_count(session.record_buf) ~= total_lines then
+    local cells = (row_obj and row_obj.cells) or {}
+    local lines = {
+      string.format(" 🗂 Vertical Record Card — Row #%d (%d Columns)", rowid, session.num_cols),
+      " [<CR>/e] Edit Field   [/] Search Field Name   [q/K] Close Split",
+      string.rep("─", 56),
+    }
 
-  for c = 1, session.num_cols do
-    local letter = parser.col_to_excel(c)
-    local cname = session.headers[c] or ("col_" .. c)
-    if #cname > 20 then cname = cname:sub(1, 19) .. "…" end
-    local val = cells[c] or ""
-    table.insert(lines, string.format(" %-3s #%-3d │ %-20s │ %s", letter, c, cname, val == "" and "∅" or val))
+    for c = 1, session.num_cols do
+      local letter = parser.col_to_excel(c)
+      local cname = session.headers[c] or ("col_" .. c)
+      if #cname > 20 then cname = cname:sub(1, 19) .. "…" end
+      local val = cells[c] or ""
+      table.insert(lines, string.format(" %-3s #%-3d │ %-20s │ %s", letter, c, cname, val == "" and "∅" or val))
+    end
+
+    vim.bo[session.record_buf].modifiable = true
+    vim.api.nvim_buf_set_lines(session.record_buf, 0, -1, false, lines)
+    vim.bo[session.record_buf].modifiable = false
+    session._record_card_rowid = rowid
+    session._record_card_edit_count = edit_cnt
+    total_lines = #lines
   end
-
-  vim.bo[session.record_buf].modifiable = true
-  vim.api.nvim_buf_set_lines(session.record_buf, 0, -1, false, lines)
-  vim.bo[session.record_buf].modifiable = false
 
   vim.api.nvim_buf_clear_namespace(session.record_buf, modal_ns, 0, -1)
   vim.api.nvim_buf_add_highlight(session.record_buf, modal_ns, "SuperCsvHeaderBanner", 0, 0, -1)
   vim.api.nvim_buf_add_highlight(session.record_buf, modal_ns, "SuperCsvFooterCell", 1, 0, -1)
-  if session.cur_col and session.cur_col + 2 <= #lines then
+  if session.cur_col and session.cur_col + 2 <= total_lines then
     vim.api.nvim_buf_add_highlight(session.record_buf, modal_ns, "SuperCsvCursorRow", session.cur_col + 2, 0, -1)
   end
 end

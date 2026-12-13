@@ -112,25 +112,70 @@ local function build_border_line(spec, widths, outer)
   return table.concat(parts)
 end
 
---- Fit string into column width with alignment and padding
+local function fast_strwidth(str)
+  if str == "" then return 0 end
+  if not str:find("[^\32-\126]") then
+    return #str
+  end
+  return vim.api.nvim_strwidth(str)
+end
+
+--- Fit string into column width with alignment and padding (pure-ASCII fast path + native nvim_strwidth)
 local function pad_cell(str, width, align_right, max_w)
-  str = tostring(str == nil and "" or str)
-  local dw = vim.fn.strdisplaywidth(str)
+  if str == nil then
+    str = ""
+  elseif type(str) ~= "string" then
+    str = tostring(str)
+  end
+  if not str:find("[^\32-\126]") then
+    local dw = #str
+    if max_w and dw > max_w then
+      if max_w <= 1 then
+        str = "…"
+        dw = 1
+      else
+        str = str:sub(1, max_w - 1) .. "…"
+        dw = max_w
+      end
+    end
+    local pad = math.max(0, width - dw)
+    if pad == 0 then
+      return str
+    elseif align_right then
+      return string.rep(" ", pad) .. str
+    else
+      return str .. string.rep(" ", pad)
+    end
+  end
+
+  local dw = fast_strwidth(str)
   if max_w and dw > max_w then
     if max_w <= 1 then
       str = "…"
+      dw = 1
     else
-      local cut = vim.fn.strcharpart(str, 0, max_w - 1)
-      while vim.fn.strdisplaywidth(cut) > max_w - 1 and #cut > 0 do
-        cut = vim.fn.strcharpart(cut, 0, vim.fn.strchars(cut) - 1)
+      local target = max_w - 1
+      local lo, hi = 0, vim.fn.strchars(str)
+      local best = ""
+      while lo <= hi do
+        local mid = math.floor((lo + hi) / 2)
+        local cand = vim.fn.strcharpart(str, 0, mid)
+        if fast_strwidth(cand) <= target then
+          best = cand
+          lo = mid + 1
+        else
+          hi = mid - 1
+        end
       end
-      str = cut .. "…"
+      str = best .. "…"
+      dw = fast_strwidth(str)
     end
-    dw = vim.fn.strdisplaywidth(str)
   end
 
   local pad = math.max(0, width - dw)
-  if align_right then
+  if pad == 0 then
+    return str
+  elseif align_right then
     return string.rep(" ", pad) .. str
   else
     return str .. string.rep(" ", pad)
@@ -281,11 +326,12 @@ function M.generate_table(headers, rows, opts)
     table.insert(lines, build_border_line(style.header_sep, col_widths, style.outer_vsep))
   end
 
-  -- 4. Data rows
+  -- 4. Data rows (hoist row_sep border string once instead of rebuilding every row)
+  local cached_row_sep = style.row_sep and build_border_line(style.row_sep, col_widths, style.outer_vsep) or nil
   for r = 1, #eff_rows do
     table.insert(lines, render_row_line(eff_rows[r], false))
-    if style.row_sep and r < #eff_rows then
-      table.insert(lines, build_border_line(style.row_sep, col_widths, style.outer_vsep))
+    if cached_row_sep and r < #eff_rows then
+      table.insert(lines, cached_row_sep)
     end
   end
 
@@ -321,11 +367,36 @@ function M.from_csv(csv_src, opts)
   local is_file = (type(csv_src) == "string" and not csv_src:find("\n") and vim.fn.filereadable(csv_src) == 1)
 
   if is_file then
-    local ok, file_lines = pcall(vim.fn.readfile, csv_src)
-    if not ok or not file_lines then
-      return nil, "Failed to read CSV file: " .. tostring(csv_src)
+    -- Stream only required lines when opts.max_rows is bounded (avoids reading 600MB CSVs into RAM!)
+    if opts.max_rows and opts.max_rows > 0 then
+      local cfg = require("super-csv.config")
+      local comment_char = opts.comment_char or cfg.get_csv_comment_char()
+      if type(comment_char) == "table" then comment_char = comment_char[1] or "" end
+      comment_char = tostring(comment_char or "")
+      local f, err = io.open(csv_src, "r")
+      if not f then
+        return nil, "Failed to read CSV file: " .. tostring(err or csv_src)
+      end
+      local needed = opts.max_rows + 2
+      local non_comment = 0
+      for l in f:lines() do
+        table.insert(raw_lines, l)
+        local trimmed = vim.trim(l)
+        if trimmed ~= "" and not (comment_char ~= "" and trimmed:sub(1, #comment_char) == comment_char) then
+          non_comment = non_comment + 1
+          if non_comment >= needed then
+            break
+          end
+        end
+      end
+      f:close()
+    else
+      local ok, file_lines = pcall(vim.fn.readfile, csv_src)
+      if not ok or not file_lines then
+        return nil, "Failed to read CSV file: " .. tostring(csv_src)
+      end
+      raw_lines = file_lines
     end
-    raw_lines = file_lines
   else
     for l in tostring(csv_src):gmatch("[^\r\n]+") do
       table.insert(raw_lines, l)

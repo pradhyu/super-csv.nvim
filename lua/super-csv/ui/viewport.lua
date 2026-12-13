@@ -6,6 +6,34 @@ local sqlite = require("super-csv.engine.sqlite")
 local config = require("super-csv.config")
 
 local ns = vim.api.nvim_create_namespace("super_csv_viewport")
+local ns_cursor = vim.api.nvim_create_namespace("super_csv_cursor")
+
+local _strwidth_cache = {}
+local _strwidth_cache_n = 0
+
+--- Fast display width: O(1) pure-ASCII path + native C nvim_strwidth with bounded cache
+local function fast_strwidth(str)
+  if str == "" then
+    return 0
+  end
+  if not str:find("[^\32-\126]") then
+    return #str
+  end
+  local cached = _strwidth_cache[str]
+  if cached then
+    return cached
+  end
+  local w = vim.api.nvim_strwidth(str)
+  if #str <= 256 then
+    if _strwidth_cache_n >= 4096 then
+      _strwidth_cache = {}
+      _strwidth_cache_n = 0
+    end
+    _strwidth_cache[str] = w
+    _strwidth_cache_n = _strwidth_cache_n + 1
+  end
+  return w
+end
 
 local BORDER_SETS = {
   heavy = {
@@ -54,30 +82,68 @@ local BORDER_SETS = {
   },
 }
 
---- Pad or truncate a UTF-8 string to exact display width
+--- Pad or truncate a UTF-8 string to exact display width (pure-ASCII zero-bridge fast path + binary search UTF-8 trim)
 local function fit_width(str, width, align_right)
-  str = tostring(str == nil and "" or str):gsub("[\r\n\t]", " ")
-  local dw = vim.fn.strdisplaywidth(str)
+  if str == nil then
+    str = ""
+  elseif type(str) ~= "string" then
+    str = tostring(str)
+  end
+  if str:find("[\r\n\t]") then
+    str = str:gsub("[\r\n\t]", " ")
+  end
+  -- Ultra-fast pure-ASCII path (handles >95% of CSV cells with zero C/Vimscript bridge calls)
+  if not str:find("[^\32-\126]") then
+    local dw = #str
+    if dw > width then
+      if width <= 1 then
+        return "…"
+      end
+      return str:sub(1, width - 1) .. "…"
+    end
+    local pad = width - dw
+    if pad == 0 then
+      return str
+    elseif align_right then
+      return string.rep(" ", pad) .. str
+    else
+      return str .. string.rep(" ", pad)
+    end
+  end
+
+  local dw = fast_strwidth(str)
   if dw > width then
     if width <= 1 then
       return "…"
     end
-    local cut = vim.fn.strcharpart(str, 0, width - 1)
-    while vim.fn.strdisplaywidth(cut) > width - 1 and #cut > 0 do
-      cut = vim.fn.strcharpart(cut, 0, vim.fn.strchars(cut) - 1)
+    local target = width - 1
+    local lo, hi = 0, vim.fn.strchars(str)
+    local best = ""
+    while lo <= hi do
+      local mid = math.floor((lo + hi) / 2)
+      local cand = vim.fn.strcharpart(str, 0, mid)
+      local cw = fast_strwidth(cand)
+      if cw <= target then
+        best = cand
+        lo = mid + 1
+      else
+        hi = mid - 1
+      end
     end
-    local pad = width - 1 - vim.fn.strdisplaywidth(cut)
-    return cut .. string.rep(" ", math.max(0, pad)) .. "…"
+    local pad = target - fast_strwidth(best)
+    return best .. string.rep(" ", math.max(0, pad)) .. "…"
   end
   local pad = width - dw
-  if align_right then
+  if pad == 0 then
+    return str
+  elseif align_right then
     return string.rep(" ", pad) .. str
   else
     return str .. string.rep(" ", pad)
   end
 end
 
---- Compute which columns fit horizontally in the current window
+--- Compute which columns fit horizontally in the current window (O(num_cols) single-pass backward seek)
 function M.compute_visible_columns(session, win_width)
   local avail = math.max(40, (win_width or 100) - 9) -- reserve 8 chars for Row # gutter
   local pinned = {}
@@ -95,6 +161,7 @@ function M.compute_visible_columns(session, win_width)
     end
   end
 
+  local pinned_used = used
   -- Ensure left_col is valid and not hidden/pinned
   local start_col = math.max(1, math.min(session.left_col or 1, session.num_cols))
   for c = start_col, session.num_cols do
@@ -123,7 +190,7 @@ function M.compute_visible_columns(session, win_width)
     back_col = back_col - 1
   end
 
-  -- If active cur_col is to the right of scrollable, advance left_col and recompute
+  -- If active cur_col is outside scrollable, jump directly in O(num_cols) without rescanning
   local cur = session.cur_col or 1
   if not session.pinned_cols[cur] and not session.hidden_cols[cur] then
     local found = false
@@ -138,18 +205,22 @@ function M.compute_visible_columns(session, win_width)
         session.left_col = cur
         return M.compute_visible_columns(session, win_width)
       else
-        -- Advance left_col until cur fits
-        while session.left_col < cur do
-          session.left_col = session.left_col + 1
-          if not session.pinned_cols[session.left_col] and not session.hidden_cols[session.left_col] then
-            local p2, s2 = M.compute_visible_columns_once(session, avail)
-            for _, c in ipairs(s2) do
-              if c == cur then
-                return p2, s2
-              end
+        -- Backward pass from cur to pack as many preceding columns as fit alongside cur
+        local rev = { cur }
+        local rem = avail - pinned_used - ((session.col_widths[cur] or 14) + 3)
+        for c = cur - 1, 1, -1 do
+          if not session.pinned_cols[c] and not session.hidden_cols[c] then
+            local cw = (session.col_widths[c] or 14) + 3
+            if cw <= rem then
+              table.insert(rev, 1, c)
+              rem = rem - cw
+            else
+              break
             end
           end
         end
+        session.left_col = rev[1]
+        return pinned, rev
       end
     end
   end
@@ -236,13 +307,42 @@ function M.render(session)
       comment_section_lines = 1
     end
   end
-  local has_nested_headers = false
-  for c = 1, (session.num_cols or 0) do
-    local h = session.headers and session.headers[c] or ""
-    if h:find(".", 1, true) then
-      has_nested_headers = true
-      break
+  -- Precompute nested header metadata once per session (eliminates O(vis_cols * num_cols) scans per frame)
+  local nested_meta = session._nested_meta
+  if not nested_meta or nested_meta.headers_ref ~= session.headers or nested_meta.num_cols ~= session.num_cols then
+    local parents = {}
+    local leaves = {}
+    local parent_counts = {}
+    local has_nested = false
+    for c = 1, (session.num_cols or 0) do
+      local h = tostring((session.headers and session.headers[c]) or "")
+      local p, lf = h:match("^(.+)%.([^%.]+)$")
+      if p and lf then
+        has_nested = true
+        if tonumber(lf) then
+          lf = "#" .. lf
+        end
+        parents[c] = p
+        leaves[c] = lf
+        parent_counts[p] = (parent_counts[p] or 0) + 1
+      else
+        leaves[c] = h
+      end
     end
+    nested_meta = {
+      headers_ref = session.headers,
+      num_cols = session.num_cols,
+      has_nested = has_nested,
+      parents = parents,
+      leaves = leaves,
+      parent_counts = parent_counts,
+    }
+    session._nested_meta = nested_meta
+  end
+  local has_nested_headers = nested_meta.has_nested
+
+  if not session._short_name then
+    session._short_name = vim.fn.fnamemodify(session.filepath, ":t")
   end
 
   local header_lines_count = (has_nested_headers and 6 or 5) + comment_section_lines
@@ -352,7 +452,7 @@ function M.render(session)
 
   local banner = string.format(
     " 󰈛 %s │ %s │ %s │ %s%s │ [?]Help%s%s%s ",
-    session.display_filename or vim.fn.fnamemodify(session.filepath, ":t"),
+    session.display_filename or session._short_name,
     engine_badge,
     row_summary,
     col_summary,
@@ -362,11 +462,245 @@ function M.render(session)
     edit_str
   )
   banner = fit_width(banner, win_width, false)
-  table.insert(lines, banner)
-  add_hl(0, 0, #banner, "SuperCsvHeaderBanner")
 
   local border_style = (session.border_style or config.options.border_style or "ascii"):lower()
   local bs = BORDER_SETS[border_style] or BORDER_SETS.ascii
+
+  -- Build a structural layout signature to check whether we can take the O(1) cursor-only fast path!
+  local vc_parts = {}
+  for i = 1, #vis_cols do
+    local vc = vis_cols[i]
+    vc_parts[i] = string.format("%d:%d:%s", vc.col, session.col_widths[vc.col] or 14, vc.pinned and "p" or "s")
+  end
+  local sort_sig = session.sort and (tostring(session.sort.col_idx or "") .. ":" .. tostring(session.sort.dir or "")) or ""
+  local hl_mod = require("super-csv.highlights")
+  local layout_sig = table.concat({
+    tostring(win_width),
+    tostring(win_height),
+    tostring(session.top_row),
+    tostring(#rows),
+    table.concat(vc_parts, ","),
+    border_style,
+    tostring(session.comments_expanded == true),
+    tostring(num_comments),
+    tostring(session.edit_count or 0),
+    tostring(session.sqlite_ready == true),
+    tostring(session.sqlite_indexing == true),
+    tostring(total_filtered),
+    tostring(session.total_rows or 0),
+    filter_str,
+    sort_sig,
+    tostring(session.grep_pattern or ""),
+    tostring(config.options.zebra_rows),
+    tostring(config.options.zebra_columns),
+    tostring(config.options.rainbow_columns),
+    tostring(config.options.heatmap),
+    tostring(config.options.show_footer_stats),
+    tostring(session.inline_subtable),
+    tostring(hl_mod._last_theme_sig or ""),
+    tostring(session.display_filename or ""),
+  }, "|")
+
+  -- Helper to build footer stats + inspector lines (shared by fast path & full render)
+  local function build_footer_lines(active_rowid_v, active_cell_raw_v)
+    local fl = {}
+    local fh = {}
+    if config.options.show_footer_stats then
+      local st = sqlite.get_fast_column_stats(session, session.cur_col)
+      local cname = session.headers[session.cur_col] or ("col_" .. session.cur_col)
+      local col_letter = parser.col_to_excel(session.cur_col)
+      local stats_line
+      if st.is_numeric then
+        stats_line = string.format(
+          " 📊 %s #%d (%s) │ COUNT: %s │ DISTINCT: %s │ NULL: %s │ SUM: %s │ AVG: %s │ MIN: %s │ MAX: %s ",
+          col_letter,
+          session.cur_col,
+          cname,
+          fmt_num(st.count),
+          fmt_num(st.distinct),
+          fmt_num(st.nulls),
+          fmt_num(st.sum, true),
+          fmt_num(st.avg, true),
+          fmt_num(st.min, true),
+          fmt_num(st.max, true)
+        )
+      else
+        stats_line = string.format(
+          " 📊 %s #%d (%s) │ COUNT: %s │ DISTINCT: %s │ NULL: %s │ MIN: %s │ MAX: %s ",
+          col_letter,
+          session.cur_col,
+          cname,
+          fmt_num(st.count),
+          fmt_num(st.distinct),
+          fmt_num(st.nulls),
+          tostring(st.min),
+          tostring(st.max)
+        )
+      end
+      stats_line = fit_width(stats_line, win_width, false)
+      table.insert(fl, stats_line)
+      table.insert(fh, "SuperCsvFooterSummary")
+    end
+    local cell_coord = string.format("%s%d", parser.col_to_excel(session.cur_col), active_rowid_v > 0 and active_rowid_v or session.cur_row)
+    local comment_key_hint = (num_comments > 0) and "[c/#]Comments " or ""
+    local inspector_line = string.format(
+      " [%s] %s = %s │ [?]Help %s[f]Filter [gv]Counts [g/]Grep [s/S]Sort [gc]Cols [gp]Pin [<leader>cv]RawCSV ",
+      cell_coord,
+      session.headers[session.cur_col] or "",
+      active_cell_raw_v == "" and "NULL" or vim.inspect(active_cell_raw_v),
+      comment_key_hint
+    )
+    inspector_line = fit_width(inspector_line, win_width, false)
+    table.insert(fl, inspector_line)
+    table.insert(fh, "SuperCsvFooterCell")
+    return fl, fh
+  end
+
+  -- Helper to apply cursor overlay highlights into `ns_cursor` (used by both full render & cursor fast path)
+  local function apply_cursor_overlays(meta, cur_r_offset, cur_col_idx)
+    local buf = session.view_buf
+    vim.api.nvim_buf_clear_namespace(buf, ns_cursor, 0, -1)
+    -- 1. Active column header highlight(s)
+    local hdr_spans = meta.hdr_col_spans[cur_col_idx]
+    if hdr_spans then
+      for i = 1, #hdr_spans do
+        local sp = hdr_spans[i]
+        pcall(vim.api.nvim_buf_set_extmark, buf, ns_cursor, sp[1], sp[2], {
+          end_col = sp[3],
+          hl_group = "SuperCsvHeaderActive",
+          priority = 225,
+        })
+      end
+    end
+    -- 2. Active row gutter, active row cells, and active cell highlight
+    local row_meta = meta.row_spans[cur_r_offset]
+    if row_meta then
+      local l0 = row_meta.l0
+      pcall(vim.api.nvim_buf_set_extmark, buf, ns_cursor, l0, row_meta.gutter_s, {
+        end_col = row_meta.gutter_e,
+        hl_group = "SuperCsvHeaderActive",
+        priority = 225,
+      })
+      local use_rb = (config.options.rainbow_columns ~= false)
+      for c_idx, csp in pairs(row_meta.cells) do
+        if c_idx == cur_col_idx then
+          pcall(vim.api.nvim_buf_set_extmark, buf, ns_cursor, l0, csp[1], {
+            end_col = csp[2],
+            hl_group = "SuperCsvCursorCell",
+            priority = 230,
+          })
+        else
+          if not csp[3] then -- not special_bg (modified/grep/heatmap)
+            pcall(vim.api.nvim_buf_set_extmark, buf, ns_cursor, l0, csp[1], {
+              end_col = csp[2],
+              hl_group = "SuperCsvCursorRow",
+              priority = 205,
+            })
+            if use_rb and csp[4] then
+              pcall(vim.api.nvim_buf_set_extmark, buf, ns_cursor, l0, csp[1], {
+                end_col = csp[2],
+                hl_group = "SuperCsvRainbowBold" .. (((c_idx - 1) % 10) + 1),
+                priority = 212,
+              })
+            end
+          end
+        end
+      end
+    end
+  end
+
+  -- Check if cursor-only fast path applies (no inline subtables on old or new row, same page & layout)
+  local prev_meta = session._render_meta
+  if prev_meta and prev_meta.layout_sig == layout_sig and not prev_meta.has_inline_subtable and #rows > 0 then
+    local cur_r_offset = session.cur_row - session.top_row + 1
+    local cur_row_obj = rows[cur_r_offset]
+    local can_fast_path = (cur_row_obj ~= nil and prev_meta.row_spans[cur_r_offset] ~= nil)
+    if can_fast_path and session.inline_subtable ~= false then
+      -- Check if newly focused cell/row would trigger an inline subtable expansion
+      local cur_val = cur_row_obj.cells[session.cur_col] or ""
+      local ctype = session.types[session.cur_col]
+      if ctype == "tbl" or ctype == "arr" or (cur_val:sub(1, 1) == "[" and cur_val:sub(-1) == "]") then
+        can_fast_path = false
+      elseif session.inline_subtable == true then
+        for _, vc in ipairs(vis_cols) do
+          local rv = cur_row_obj.cells[vc.col] or ""
+          local ct = session.types[vc.col]
+          if ct == "tbl" or ct == "arr" or (rv:sub(1, 1) == "[" and rv:sub(-1) == "]") then
+            can_fast_path = false
+            break
+          end
+        end
+      end
+    end
+
+    if can_fast_path then
+      local active_cell_raw = cur_row_obj.cells[session.cur_col] or ""
+      local active_rowid = cur_row_obj.rowid or session.cur_row
+      local fl, fh = build_footer_lines(active_rowid, active_cell_raw)
+      local buf = session.view_buf
+
+      vim.bo[buf].modifiable = true
+      vim.api.nvim_buf_set_lines(buf, 0, 1, false, { banner })
+      vim.api.nvim_buf_set_lines(buf, prev_meta.footer_start_l0, prev_meta.total_lines, false, fl)
+      vim.bo[buf].modifiable = false
+      vim.bo[buf].modified = false
+
+      -- Re-apply banner & footer highlights (lines replaced above)
+      pcall(vim.api.nvim_buf_set_extmark, buf, ns, 0, 0, {
+        end_col = #banner,
+        hl_group = "SuperCsvHeaderBanner",
+        priority = 200,
+      })
+      for i = 1, #fl do
+        pcall(vim.api.nvim_buf_set_extmark, buf, ns, prev_meta.footer_start_l0 + i - 1, 0, {
+          end_col = #fl[i],
+          hl_group = fh[i],
+          priority = 200,
+        })
+      end
+
+      apply_cursor_overlays(prev_meta, cur_r_offset, session.cur_col)
+
+      if win and vim.api.nvim_win_is_valid(win) then
+        local target_buf_line = prev_meta.row_spans[cur_r_offset].l0 + 1
+        session._rendering = true
+        pcall(vim.api.nvim_win_call, win, function()
+          vim.fn.winrestview({
+            topline = 1,
+            leftcol = 0,
+            lnum = math.min(prev_meta.total_lines, target_buf_line),
+            col = 0,
+          })
+        end)
+        session._rendering = false
+      end
+
+      if session.record_win and vim.api.nvim_win_is_valid(session.record_win) then
+        require("super-csv.ui.modals").refresh_record_card(session)
+      end
+      return
+    end
+  end
+
+  table.insert(lines, banner)
+  add_hl(0, 0, #banner, "SuperCsvHeaderBanner")
+
+  local render_meta = {
+    layout_sig = layout_sig,
+    has_inline_subtable = false,
+    hdr_col_spans = {}, -- col -> { { l0, s, e }, ... }
+    row_spans = {}, -- r_offset -> { l0, gutter_s, gutter_e, cells = { [col] = { s, e, is_special_bg, non_empty } } }
+    footer_start_l0 = 0,
+    total_lines = 0,
+  }
+  local function record_hdr_span(col_idx, l0, s, e)
+    local t = render_meta.hdr_col_spans[col_idx]
+    if not t then
+      t = {}
+      render_meta.hdr_col_spans[col_idx] = t
+    end
+    table.insert(t, { l0, s, e })
+  end
 
   -- Helper to build horizontal border lines
   local row_gutter_w = 7
@@ -385,7 +719,7 @@ function M.render(session)
   end
 
   local top_border = build_border(bs.top[1], bs.top[2], bs.top[3], bs.top[4], bs.top[5])
-  local grid_display_w = vim.fn.strdisplaywidth(top_border)
+  local grid_display_w = fast_strwidth(top_border)
 
   -- 1b. Collapsible Top Comments Section (shows all `#` comments from anywhere in the CSV with their file line numbers)
   if num_comments > 0 then
@@ -478,18 +812,6 @@ function M.render(session)
     return ((c - 1) % 10) + 1
   end
 
-  local function split_nested_header(h)
-    h = tostring(h or "")
-    local parent, leaf = h:match("^(.+)%.([^%.]+)$")
-    if parent and leaf then
-      if tonumber(leaf) then
-        leaf = "#" .. leaf
-      end
-      return parent, leaf
-    end
-    return nil, h
-  end
-
   local function build_nested_parent_header_line()
     local l_idx = #lines
     local segs = {}
@@ -512,39 +834,29 @@ function M.render(session)
     while idx <= n_vis do
       local vc = vis_cols[idx]
       local c = vc.col
-      local parent = split_nested_header(session.headers[c] or ("col_" .. c))
+      local parent = nested_meta.parents[c]
       local is_pin_sep = (idx > 1 and vis_cols[idx - 1].pinned and not vc.pinned)
       push(is_pin_sep and bs.v_pin or bs.v_outer, is_pin_sep and "SuperCsvBorderPinned" or "SuperCsvBorder")
 
       if parent then
-        -- Find contiguous visible columns belonging to the same nested parent table and pin state
         local end_idx = idx
         local span_w = session.col_widths[c] or 14
-        local has_active = (c == session.cur_col)
         local has_filter = (session.filters and session.filters[c] ~= nil)
         while end_idx + 1 <= n_vis do
           local next_vc = vis_cols[end_idx + 1]
-          local next_parent = split_nested_header(session.headers[next_vc.col] or "")
+          local next_parent = nested_meta.parents[next_vc.col]
           if next_parent == parent and next_vc.pinned == vc.pinned then
             end_idx = end_idx + 1
             span_w = span_w + (session.col_widths[next_vc.col] or 14) + 3
-            if next_vc.col == session.cur_col then has_active = true end
             if session.filters and session.filters[next_vc.col] then has_filter = true end
           else
             break
           end
         end
         local group_cnt = end_idx - idx + 1
-        local total_for_parent = 0
-        for sc = 1, (session.num_cols or 0) do
-          local sp = split_nested_header(session.headers[sc] or "")
-          if sp == parent then
-            total_for_parent = total_for_parent + 1
-          end
-        end
+        local total_for_parent = nested_meta.parent_counts[parent] or group_cnt
         local h_hl = use_rainbow and ("SuperCsvRainbowHeader" .. col_rainbow_idx(c)) or "SuperCsvHeaderPinned"
         if has_filter then h_hl = "SuperCsvHeaderFiltered" end
-        if has_active then h_hl = "SuperCsvHeaderActive" end
 
         local group_label
         if total_for_parent > group_cnt then
@@ -555,16 +867,19 @@ function M.render(session)
           group_label = string.format("󰙅 %s", parent)
         end
         local cell_txt = " " .. fit_width(group_label, span_w, false) .. " "
+        local span_s = cur_byte
         push(cell_txt, h_hl)
+        for gi = idx, end_idx do
+          record_hdr_span(vis_cols[gi].col, l_idx, span_s, cur_byte)
+        end
         idx = end_idx + 1
       else
         local w = session.col_widths[c] or 14
         local h_hl = "SuperCsvHeaderType"
-        if c == session.cur_col then
-          h_hl = "SuperCsvHeaderActive"
-        end
         local cell_txt = " " .. fit_width("─", w, false) .. " "
+        local span_s = cur_byte
         push(cell_txt, h_hl)
+        record_hdr_span(c, l_idx, span_s, cur_byte)
         idx = idx + 1
       end
     end
@@ -610,9 +925,6 @@ function M.render(session)
       if session.filters and session.filters[c] then
         h_hl = "SuperCsvHeaderFiltered"
       end
-      if c == session.cur_col then
-        h_hl = "SuperCsvHeaderActive"
-      end
 
       local cell_txt
       if not is_second_line then
@@ -626,15 +938,17 @@ function M.render(session)
         local b_str = (#badges > 0) and (" " .. table.concat(badges, "")) or ""
         local t_badge = "[" .. (session.types[c] or "str") .. "]"
         local left_part = string.format("%s #%d%s", letter, c, b_str)
-        local space = math.max(1, w - vim.fn.strdisplaywidth(left_part) - vim.fn.strdisplaywidth(t_badge))
+        local space = math.max(1, w - fast_strwidth(left_part) - fast_strwidth(t_badge))
         cell_txt = " " .. fit_width(left_part .. string.rep(" ", space) .. t_badge, w, false) .. " "
       else
         local raw_hdr = session.headers[c] or ("col_" .. c)
-        local _, leaf = split_nested_header(raw_hdr)
+        local leaf = nested_meta.leaves[c] or raw_hdr
         cell_txt = " " .. fit_width(has_nested_headers and leaf or raw_hdr, w, false) .. " "
       end
 
+      local span_s = cur_byte
       push(cell_txt, h_hl)
+      record_hdr_span(c, l_idx, span_s, cur_byte)
     end
     push(bs.v_outer, "SuperCsvBorderPinned")
 
@@ -702,11 +1016,12 @@ function M.render(session)
       st.num_cols == 1 and "" or "s"
     )
     local vi = bs.v_inner
-    local title_line = vi .. fit_width("  ↳ SUB", row_gutter_w, false) .. vi .. fit_width(title_txt, inner_avail, false) .. vi
+    local sub_gutter = fit_width("  ↳ SUB", row_gutter_w, false)
+    local title_line = vi .. sub_gutter .. vi .. fit_width(title_txt, inner_avail, false) .. vi
     local t_idx = #lines
     table.insert(lines, title_line)
     local p1 = #vi
-    local p2 = p1 + #fit_width("  ↳ SUB", row_gutter_w, false)
+    local p2 = p1 + #sub_gutter
     local p3 = p2 + #vi
     add_hl(t_idx, 0, p1, "SuperCsvBorderPinned")
     add_hl(t_idx, p1, p2, "SuperCsvHeaderPinned")
@@ -722,12 +1037,10 @@ function M.render(session)
     if st.num_cols > sub_cols then
       table.insert(hdr_parts, string.format(" (+%d cols) ", st.num_cols - sub_cols))
     end
-    local sub_hdr_body = bs.sub_top_l .. string.rep(bs.sub_fill, math.min(inner_avail - 6, vim.fn.strdisplaywidth(table.concat(hdr_parts, vi)))) .. bs.sub_top_r
     local sh_line = vi .. string.rep(" ", row_gutter_w) .. vi .. " " .. fit_width(vi .. table.concat(hdr_parts, vi) .. vi, inner_avail - 1, false) .. vi
     local sh_idx = #lines
     table.insert(lines, sh_line)
     add_hl(sh_idx, 0, #sh_line, "SuperCsvHeaderPinned")
-    local _ = sub_hdr_body
 
     -- Render subtable rows
     if st.num_rows == 0 then
@@ -762,6 +1075,8 @@ function M.render(session)
     end
   end
 
+  local grep_lower = (session.grep_pattern and session.grep_pattern ~= "") and session.grep_pattern:lower() or nil
+
   if #rows == 0 then
     local empty_line = bs.v_outer .. " " .. fit_width("No rows match the active filter / grep criteria. Press 'F' or '<leader>cF' to clear filters.", win_width - 4, false) .. " " .. bs.v_outer
     table.insert(lines, empty_line)
@@ -780,10 +1095,10 @@ function M.render(session)
       local row_subtable_to_render = nil
       local row_subtable_col_name = nil
 
-      local function push(txt, hl, fg_hl)
+      local function push(txt, hl, fg_hl, bg_prio)
         table.insert(segs, txt)
         if hl then
-          table.insert(seg_hls, { cur_byte, cur_byte + #txt, hl, 200 })
+          table.insert(seg_hls, { cur_byte, cur_byte + #txt, hl, bg_prio or 200 })
         end
         if fg_hl then
           table.insert(seg_hls, { cur_byte, cur_byte + #txt, fg_hl, 210 })
@@ -792,8 +1107,16 @@ function M.render(session)
       end
 
       push(bs.v_inner, "SuperCsvBorder")
+      local gutter_s = cur_byte
       local r_num_txt = fit_width(tostring(row_obj.rowid or abs_row) .. " ", row_gutter_w, true)
-      push(r_num_txt, is_cur_row and "SuperCsvHeaderActive" or "SuperCsvHeaderType")
+      push(r_num_txt, "SuperCsvHeaderType")
+      local row_cells_meta = {}
+      render_meta.row_spans[r_offset] = {
+        l0 = l_idx,
+        gutter_s = gutter_s,
+        gutter_e = cur_byte,
+        cells = row_cells_meta,
+      }
 
       for idx, vc in ipairs(vis_cols) do
         local c = vc.col
@@ -827,38 +1150,36 @@ function M.render(session)
         end
         local cell_str = " " .. fit_width(disp_val, w, align_right) .. " "
 
-        -- Determine highlight group with Excel priority:
-        -- Active Cell > Modified Cell > Grep Match > Heatmap > Active Row > Pinned Col > Alternating Row/Col
+        -- Base cursor-independent highlight group (active row & active cell are layered in ns_cursor)
         local cell_hl
         local fg_hl
+        local bg_prio = 200
         local is_mod = session.modified_cells and session.modified_cells[row_obj.rowid] and session.modified_cells[row_obj.rowid][c] ~= nil
-        local is_grep_match = (session.grep_pattern and session.grep_pattern ~= "" and raw_val:lower():find(session.grep_pattern:lower(), 1, true) ~= nil)
+        local is_grep_match = (grep_lower ~= nil and raw_val:lower():find(grep_lower, 1, true) ~= nil)
         local is_even_row = (r_offset % 2 == 0)
         local is_even_col = (idx % 2 == 0)
         local is_special_bg = false
 
-        if is_cur_cell then
-          cell_hl = "SuperCsvCursorCell"
-          is_special_bg = true
-        elseif is_mod then
+        if is_mod then
           cell_hl = "SuperCsvCellModified"
+          bg_prio = 215
           is_special_bg = true
         elseif is_grep_match then
           cell_hl = "SuperCsvCellMatch"
+          bg_prio = 215
           is_special_bg = true
         elseif col_minmax[c] and raw_val ~= "" then
           local nv = tonumber((raw_val:gsub("^%$", ""):gsub(",", "")))
           if nv then
             local ratio = (nv - col_minmax[c].min) / (col_minmax[c].max - col_minmax[c].min)
             cell_hl = (ratio >= 0.66) and "SuperCsvHeatHigh" or ((ratio >= 0.33) and "SuperCsvHeatMid" or "SuperCsvHeatLow")
+            bg_prio = 215
             is_special_bg = true
           end
         end
 
         if not cell_hl then
-          if is_cur_row then
-            cell_hl = "SuperCsvCursorRow"
-          elseif vc.pinned then
+          if vc.pinned then
             if config.options.zebra_rows then
               cell_hl = is_even_row and "SuperCsvColPinnedEven" or "SuperCsvColPinnedOdd"
             else
@@ -884,7 +1205,7 @@ function M.render(session)
             fg_hl = "SuperCsvTypeNull"
           elseif use_rainbow then
             local r_idx = col_rainbow_idx(c)
-            fg_hl = (vc.pinned or is_cur_row or is_subtable_col)
+            fg_hl = (vc.pinned or is_subtable_col)
               and ("SuperCsvRainbowBold" .. r_idx)
               or ("SuperCsvRainbow" .. r_idx)
           elseif is_subtable_col then
@@ -901,7 +1222,9 @@ function M.render(session)
           end
         end
 
-        push(cell_str, cell_hl, fg_hl)
+        local cell_s = cur_byte
+        push(cell_str, cell_hl, fg_hl, bg_prio)
+        row_cells_meta[c] = { cell_s, cur_byte, is_special_bg, raw_val ~= "" }
       end
 
       push(bs.v_inner, "SuperCsvBorder")
@@ -912,6 +1235,7 @@ function M.render(session)
       end
 
       if row_subtable_to_render then
+        render_meta.has_inline_subtable = true
         render_inline_subtable(row_subtable_to_render, row_subtable_col_name, row_obj.rowid or abs_row)
       end
     end
@@ -921,80 +1245,49 @@ function M.render(session)
   table.insert(lines, bot_border)
   add_hl(#lines - 1, 0, #bot_border, "SuperCsvBorderPinned")
 
-  -- 4. Excel Bottom Summary Bar (COUNT, DISTINCT, NULLS, SUM, AVG, MIN, MAX over current batch)
-  if config.options.show_footer_stats then
-    local st = sqlite.get_fast_column_stats(session, session.cur_col)
-    local cname = session.headers[session.cur_col] or ("col_" .. session.cur_col)
-    local col_letter = parser.col_to_excel(session.cur_col)
-    local stats_line
-    if st.is_numeric then
-      stats_line = string.format(
-        " 📊 %s #%d (%s) │ COUNT: %s │ DISTINCT: %s │ NULL: %s │ SUM: %s │ AVG: %s │ MIN: %s │ MAX: %s ",
-        col_letter,
-        session.cur_col,
-        cname,
-        fmt_num(st.count),
-        fmt_num(st.distinct),
-        fmt_num(st.nulls),
-        fmt_num(st.sum, true),
-        fmt_num(st.avg, true),
-        fmt_num(st.min, true),
-        fmt_num(st.max, true)
-      )
-    else
-      stats_line = string.format(
-        " 📊 %s #%d (%s) │ COUNT: %s │ DISTINCT: %s │ NULL: %s │ MIN: %s │ MAX: %s ",
-        col_letter,
-        session.cur_col,
-        cname,
-        fmt_num(st.count),
-        fmt_num(st.distinct),
-        fmt_num(st.nulls),
-        tostring(st.min),
-        tostring(st.max)
-      )
-    end
-    stats_line = fit_width(stats_line, win_width, false)
-    table.insert(lines, stats_line)
-    add_hl(#lines - 1, 0, #stats_line, "SuperCsvFooterSummary")
+  -- 4 & 5. Bottom Summary Bar + Active Cell Inspector
+  render_meta.footer_start_l0 = #lines
+  local fl, fh = build_footer_lines(active_rowid, active_cell_raw)
+  for i = 1, #fl do
+    table.insert(lines, fl[i])
+    add_hl(#lines - 1, 0, #fl[i], fh[i])
   end
-
-  -- 5. Active Cell Inspector & Quick Keys Bar
-  local cell_coord = string.format("%s%d", parser.col_to_excel(session.cur_col), active_rowid > 0 and active_rowid or session.cur_row)
-  local comment_key_hint = (num_comments > 0) and "[c/#]Comments " or ""
-  local inspector_line = string.format(
-    " [%s] %s = %s │ [?]Help %s[f]Filter [gv]Counts [g/]Grep [s/S]Sort [gc]Cols [gp]Pin [<leader>cv]RawCSV ",
-    cell_coord,
-    session.headers[session.cur_col] or "",
-    active_cell_raw == "" and "NULL" or vim.inspect(active_cell_raw),
-    comment_key_hint
-  )
-  inspector_line = fit_width(inspector_line, win_width, false)
-  table.insert(lines, inspector_line)
-  add_hl(#lines - 1, 0, #inspector_line, "SuperCsvFooterCell")
+  render_meta.total_lines = #lines
+  session._render_meta = render_meta
 
   -- Write lines & apply extmarks atomically
-  vim.bo[session.view_buf].modifiable = true
-  vim.api.nvim_buf_set_lines(session.view_buf, 0, -1, false, lines)
-  vim.bo[session.view_buf].modifiable = false
-  vim.bo[session.view_buf].modified = false
+  local buf = session.view_buf
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].modified = false
 
-  vim.api.nvim_buf_clear_namespace(session.view_buf, ns, 0, -1)
-  for _, op in ipairs(hl_ops) do
-    pcall(vim.api.nvim_buf_set_extmark, session.view_buf, ns, op[1], op[2], {
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  local set_extmark = vim.api.nvim_buf_set_extmark
+  for i = 1, #hl_ops do
+    local op = hl_ops[i]
+    pcall(set_extmark, buf, ns, op[1], op[2], {
       end_col = op[3],
       hl_group = op[4],
       priority = op[5] or 200,
     })
   end
 
+  -- Apply active row/cell/header cursor overlays in ns_cursor
+  apply_cursor_overlays(render_meta, session.cur_row - session.top_row + 1, session.cur_col)
+
   -- Position Neovim cursor on the active row line and lock topline=1 so header NEVER scrolls out of view
   if win and vim.api.nvim_win_is_valid(win) then
-    vim.wo[win].scrolloff = 0
-    vim.wo[win].sidescrolloff = 0
+    if vim.wo[win].scrolloff ~= 0 then
+      vim.wo[win].scrolloff = 0
+    end
+    if vim.wo[win].sidescrolloff ~= 0 then
+      vim.wo[win].sidescrolloff = 0
+    end
     local first_data_line = (session.header_lines_count or 5) + 1
     local target_buf_line = active_row_buf_line
       or math.max(first_data_line, math.min(#lines - footer_lines, first_data_line + (session.cur_row - session.top_row)))
+    session._rendering = true
     pcall(vim.api.nvim_win_call, win, function()
       vim.fn.winrestview({
         topline = 1,
@@ -1003,6 +1296,7 @@ function M.render(session)
         col = 0,
       })
     end)
+    session._rendering = false
   end
 
   -- If Vertical Record Card split is open, keep it synchronized!

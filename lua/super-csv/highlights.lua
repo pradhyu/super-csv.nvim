@@ -112,17 +112,22 @@ local function pick_bg(...)
 end
 
 local function current_theme_sig()
-  local n = get_hl("Normal")
-  local cl = get_hl("CursorLine")
-  local t = get_hl("Title")
-  return table.concat({
-    tostring(vim.g.colors_name or ""),
-    tostring(vim.o.background or ""),
-    tostring(n.fg or ""),
-    tostring(n.bg or ""),
-    tostring(cl.bg or ""),
-    tostring(t.fg or ""),
-  }, ":")
+  local ok_n, n = pcall(vim.api.nvim_get_hl, 0, { name = "Normal", link = false })
+  local ok_cl, cl = pcall(vim.api.nvim_get_hl, 0, { name = "CursorLine", link = false })
+  local ok_t, t = pcall(vim.api.nvim_get_hl, 0, { name = "Title", link = false })
+  local nfg = (ok_n and n and n.fg) or -1
+  local nbg = (ok_n and n and n.bg) or -1
+  local clbg = (ok_cl and cl and cl.bg) or -1
+  local tfg = (ok_t and t and t.fg) or -1
+  return string.format(
+    "%s:%s:%d:%d:%d:%d",
+    vim.g.colors_name or "",
+    vim.o.background or "",
+    nfg,
+    nbg,
+    clbg,
+    tfg
+  )
 end
 
 function M.ensure_synced()

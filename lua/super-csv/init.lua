@@ -151,11 +151,13 @@ local function attach_keymaps(session)
 
   map("<C-e>", function()
     local step = vim.v.count1
-    scroll_rows(nil, step)
+    local max_r = session.filtered_rows or session.total_rows or 1
+    local pg = session.page_size or 30
+    session.top_row = math.min(math.max(1, max_r - pg + 1), session.top_row + step)
     if session.cur_row < session.top_row then
       session.cur_row = session.top_row
-      viewport.render(session)
     end
+    viewport.render(session)
   end, "Scroll Viewport Down (<C-e>)")
 
   map("<C-y>", function()
@@ -947,9 +949,11 @@ function M.close_subtable(session)
   return false
 end
 
+M._json_cache_info = {} -- cache_csv -> { comment_items, num_rows, num_cols }
+
 --- Visualize a JSON / JSONL file (or the current JSON buffer) as a 2D CSV Grid in SuperCsv
 function M.open_json(filepath, output_csv_path)
-  highlights.setup()
+  highlights.ensure_synced()
   vim.fn.mkdir(config.options.cache_dir, "p")
 
   local cur_buf = vim.api.nvim_get_current_buf()
@@ -979,23 +983,33 @@ function M.open_json(filepath, output_csv_path)
       cache_csv = vim.fn.fnamemodify(cache_csv, ":p")
     end
 
-    local ok, out_or_err, info = json_engine.convert_json_to_csv(filepath, cache_csv)
-    if not ok then
-      vim.notify("[SuperCsv JSON Error] " .. tostring(out_or_err), vim.log.levels.ERROR)
-      return nil
+    local info = (not output_csv_path) and M._json_cache_info[cache_csv] or nil
+    if not (info and vim.fn.filereadable(cache_csv) == 1) then
+      local ok, out_or_err, parsed_info = json_engine.convert_json_to_csv(filepath, cache_csv)
+      if not ok then
+        vim.notify("[SuperCsv JSON Error] " .. tostring(out_or_err), vim.log.levels.ERROR)
+        return nil
+      end
+      info = parsed_info
+      M._json_cache_info[cache_csv] = info
     end
 
     M.disabled_paths[filepath] = nil
     M.disabled_paths[cache_csv] = nil
-    local session = M.open(cache_csv, { _skip_json_redirect = true })
+    local disp_name = string.format("%s [JSON→CSV %d×%d]", vim.fn.fnamemodify(filepath, ":t"), info.num_rows, info.num_cols)
+    local session = M.open(cache_csv, {
+      _skip_json_redirect = true,
+      display_filename = disp_name,
+      comments = info.comment_items,
+      source_json_path = filepath,
+    })
     if session then
       session.source_json_path = filepath
       if info.comment_items then
         session.comments = info.comment_items
       end
-      session.display_filename = string.format("%s [JSON→CSV %d×%d]", vim.fn.fnamemodify(filepath, ":t"), info.num_rows, info.num_cols)
+      session.display_filename = disp_name
       M.sessions_by_path[filepath] = session
-      viewport.render(session)
     end
     return session
   else
@@ -1015,25 +1029,62 @@ function M.open_json(filepath, output_csv_path)
     end
 
     M.disabled_paths[cache_csv] = nil
-    local session = M.open(cache_csv, { _skip_json_redirect = true })
+    local buf_label = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(cur_buf), ":t")
+    if buf_label == "" then buf_label = "Buffer" end
+    local disp_name = string.format("%s [JSON→CSV %d×%d]", buf_label, info.num_rows, info.num_cols)
+    local session = M.open(cache_csv, {
+      _skip_json_redirect = true,
+      display_filename = disp_name,
+      comments = info.comment_items,
+      source_json_buf = cur_buf,
+    })
     if session then
       session.source_json_buf = cur_buf
       if info.comment_items then
         session.comments = info.comment_items
       end
-      local buf_label = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(cur_buf), ":t")
-      if buf_label == "" then buf_label = "Buffer" end
-      session.display_filename = string.format("%s [JSON→CSV %d×%d]", buf_label, info.num_rows, info.num_cols)
-      viewport.render(session)
+      session.display_filename = disp_name
     end
     return session
+  end
+end
+
+--- Clean up SQLite connection, libuv timers, and session tables when a viewport buffer closes
+function M.cleanup_session(session)
+  if not session then return end
+  if session._batch_timer then
+    pcall(function()
+      session._batch_timer:stop()
+      session._batch_timer:close()
+    end)
+    session._batch_timer = nil
+  end
+  if session._resize_timer then
+    pcall(function()
+      session._resize_timer:stop()
+      session._resize_timer:close()
+    end)
+    session._resize_timer = nil
+  end
+  if session.db then
+    pcall(sqlite.close_db, session.db)
+    session.db = nil
+  end
+  if session.view_buf and M.sessions_by_buf[session.view_buf] == session then
+    M.sessions_by_buf[session.view_buf] = nil
+  end
+  if session.filepath and M.sessions_by_path[session.filepath] == session then
+    M.sessions_by_path[session.filepath] = nil
+  end
+  if session.source_json_path and M.sessions_by_path[session.source_json_path] == session then
+    M.sessions_by_path[session.source_json_path] = nil
   end
 end
 
 --- Open a CSV (or JSON/JSONL) file in the 2D Excel Virtual Viewport
 function M.open(filepath, open_opts)
   open_opts = open_opts or {}
-  highlights.setup()
+  highlights.ensure_synced()
   filepath = filepath and filepath ~= "" and vim.fn.fnamemodify(filepath, ":p") or vim.api.nvim_buf_get_name(0)
 
   if not open_opts._skip_json_redirect then
@@ -1061,6 +1112,8 @@ function M.open(filepath, open_opts)
   local cur_size = st and st.size or 0
   if existing and existing.view_buf and vim.api.nvim_buf_is_valid(existing.view_buf)
     and existing.mtime == cur_mtime and existing.file_size == cur_size and existing.comments ~= nil then
+    if open_opts.display_filename then existing.display_filename = open_opts.display_filename end
+    if open_opts.comments then existing.comments = open_opts.comments end
     vim.api.nvim_win_set_buf(0, existing.view_buf)
     existing.view_win = vim.api.nvim_get_current_win()
     vim.b[existing.view_buf].snacks_scroll = false
@@ -1070,6 +1123,8 @@ function M.open(filepath, open_opts)
     M.attach_buf_autocmds(existing)
     viewport.render(existing)
     return existing
+  elseif existing then
+    M.cleanup_session(existing)
   end
 
   local slice, err = parser.read_initial_slice(filepath, config.options.batch_size or 500)
@@ -1139,22 +1194,40 @@ function M.open(filepath, open_opts)
     redo_stack = {},
   }
 
+  if open_opts.display_filename then
+    session.display_filename = open_opts.display_filename
+  end
+  if open_opts.comments then
+    session.comments = open_opts.comments
+  end
+  if open_opts.source_json_path then
+    session.source_json_path = open_opts.source_json_path
+  end
+  if open_opts.source_json_buf then
+    session.source_json_buf = open_opts.source_json_buf
+  end
+
   M.sessions_by_buf[view_buf] = session
   M.sessions_by_path[filepath] = session
 
   attach_keymaps(session)
   M.attach_buf_autocmds(session)
 
-  -- Render Stage 1 immediately (< 15ms)
-  viewport.render(session)
-
-  -- Open cached SQLite DB if present, or import synchronously only for small files (< 2MB)
+  -- Open cached SQLite DB or fast in-process FFI import (< 2ms for < 2MB files) BEFORE initial render
+  -- so small files render ONCE with SQLite ready instead of rendering twice!
+  local rendered_after_ready = false
   if config.options.sqlite_backend then
     sqlite.init_session_db(session, function()
-      if vim.api.nvim_buf_is_valid(view_buf) then
+      if rendered_after_ready and vim.api.nvim_buf_is_valid(view_buf) then
         viewport.render(session)
       end
     end, false)
+  end
+
+  -- Render Stage 1 immediately (< 15ms); if SQLite completed synchronously above, skip redundant scheduled render
+  viewport.render(session)
+  if not session.sqlite_ready then
+    rendered_after_ready = true
   end
 
   return session
@@ -1164,6 +1237,16 @@ function M.attach_buf_autocmds(session)
   local view_buf = session.view_buf
   local short_name = vim.fn.fnamemodify(session.filepath, ":t")
   local grp = vim.api.nvim_create_augroup("SuperCsvBuf_" .. view_buf, { clear = true })
+
+  -- Clean up SQLite connection & timers when viewport buffer is wiped
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    group = grp,
+    buffer = view_buf,
+    once = true,
+    callback = function()
+      M.cleanup_session(session)
+    end,
+  })
 
   -- Support `:w` on the virtual viewport buffer
   vim.api.nvim_create_autocmd("BufWriteCmd", {
@@ -1180,13 +1263,35 @@ function M.attach_buf_autocmds(session)
     end,
   })
 
-  -- Re-render automatically on window resize, and clamp topline=1 on any WinScrolled
-  vim.api.nvim_create_autocmd({ "WinResized", "VimResized", "BufWinEnter" }, {
+  -- Debounced re-render on window resize (skips if dimensions unchanged), immediate on BufWinEnter
+  local uv = vim.uv or vim.loop
+  vim.api.nvim_create_autocmd("BufWinEnter", {
     group = grp,
     buffer = view_buf,
     callback = function()
       session.view_win = vim.fn.bufwinid(view_buf)
       viewport.render(session)
+    end,
+  })
+
+  vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+    group = grp,
+    buffer = view_buf,
+    callback = function()
+      session.view_win = vim.fn.bufwinid(view_buf)
+      if uv and uv.new_timer and #vim.api.nvim_list_uis() > 0 then
+        if not session._resize_timer then
+          session._resize_timer = uv.new_timer()
+        end
+        session._resize_timer:stop()
+        session._resize_timer:start(30, 0, vim.schedule_wrap(function()
+          if vim.api.nvim_buf_is_valid(view_buf) then
+            viewport.render(session)
+          end
+        end))
+      else
+        viewport.render(session)
+      end
     end,
   })
 
@@ -1860,54 +1965,70 @@ function M.setup(opts)
   vim.api.nvim_create_autocmd("ColorScheme", {
     group = augroup,
     callback = function()
-      highlights.setup()
+      highlights.ensure_synced()
       for _, s in pairs(M.sessions_by_buf) do
-        if s.view_buf and vim.api.nvim_buf_is_valid(s.view_buf) then
+        if s.view_buf and vim.api.nvim_buf_is_valid(s.view_buf) and vim.fn.bufwinid(s.view_buf) ~= -1 then
           viewport.render(s)
         end
       end
     end,
   })
 
-  -- Global mouse-wheel hover support: scrolling over a SuperCsv window (even when another split/terminal is focused)
-  -- scrolls the virtual rows while keeping the Excel header frozen at topline=1
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = augroup,
+    callback = function()
+      local to_clean = {}
+      for _, s in pairs(M.sessions_by_buf) do
+        table.insert(to_clean, s)
+      end
+      for _, s in ipairs(to_clean) do
+        M.cleanup_session(s)
+      end
+    end,
+  })
+
+  -- Global mouse-wheel hover support: O(1) fast-exit when no SuperCsv session is open; hoisted keycodes
+  local KEY_WHEEL_DOWN = vim.api.nvim_replace_termcodes("<ScrollWheelDown>", true, false, true)
+  local KEY_WHEEL_UP = vim.api.nvim_replace_termcodes("<ScrollWheelUp>", true, false, true)
   for _, mode in ipairs({ "n", "i", "v", "t" }) do
     vim.keymap.set(mode, "<ScrollWheelDown>", function()
-      local mp = vim.fn.getmousepos()
-      if mp and mp.winid and mp.winid > 0 and vim.api.nvim_win_is_valid(mp.winid) then
-        local b = vim.api.nvim_win_get_buf(mp.winid)
-        local s = M.sessions_by_buf[b]
-        if s then
-          s.view_win = mp.winid
-          if not s.sqlite_ready and not s.eof_reached then
-            parser.ensure_rows_loaded(s, (s.top_row or 1) + (s.page_size or 30) + 40)
+      if next(M.sessions_by_buf) ~= nil then
+        local mp = vim.fn.getmousepos()
+        if mp and mp.winid and mp.winid > 0 and vim.api.nvim_win_is_valid(mp.winid) then
+          local b = vim.api.nvim_win_get_buf(mp.winid)
+          local s = M.sessions_by_buf[b]
+          if s then
+            s.view_win = mp.winid
+            if not s.sqlite_ready and not s.eof_reached then
+              parser.ensure_rows_loaded(s, (s.top_row or 1) + (s.page_size or 30) + 40)
+            end
+            local max_r = s.filtered_rows or s.total_rows or 1
+            s.cur_row = math.min(max_r, s.cur_row + 3)
+            s.top_row = math.min(math.max(1, max_r - (s.page_size or 30) + 1), s.top_row + 3)
+            viewport.render(s)
+            return
           end
-          local max_r = s.filtered_rows or s.total_rows or 1
-          s.cur_row = math.min(max_r, s.cur_row + 3)
-          s.top_row = math.min(math.max(1, max_r - (s.page_size or 30) + 1), s.top_row + 3)
-          viewport.render(s)
-          return
         end
       end
-      local key = vim.api.nvim_replace_termcodes("<ScrollWheelDown>", true, false, true)
-      vim.api.nvim_feedkeys(key, "n", false)
+      vim.api.nvim_feedkeys(KEY_WHEEL_DOWN, "n", false)
     end, { silent = true, desc = "SuperCsv: Hover Scroll Down" })
 
     vim.keymap.set(mode, "<ScrollWheelUp>", function()
-      local mp = vim.fn.getmousepos()
-      if mp and mp.winid and mp.winid > 0 and vim.api.nvim_win_is_valid(mp.winid) then
-        local b = vim.api.nvim_win_get_buf(mp.winid)
-        local s = M.sessions_by_buf[b]
-        if s then
-          s.view_win = mp.winid
-          s.cur_row = math.max(1, s.cur_row - 3)
-          s.top_row = math.max(1, s.top_row - 3)
-          viewport.render(s)
-          return
+      if next(M.sessions_by_buf) ~= nil then
+        local mp = vim.fn.getmousepos()
+        if mp and mp.winid and mp.winid > 0 and vim.api.nvim_win_is_valid(mp.winid) then
+          local b = vim.api.nvim_win_get_buf(mp.winid)
+          local s = M.sessions_by_buf[b]
+          if s then
+            s.view_win = mp.winid
+            s.cur_row = math.max(1, s.cur_row - 3)
+            s.top_row = math.max(1, s.top_row - 3)
+            viewport.render(s)
+            return
+          end
         end
       end
-      local key = vim.api.nvim_replace_termcodes("<ScrollWheelUp>", true, false, true)
-      vim.api.nvim_feedkeys(key, "n", false)
+      vim.api.nvim_feedkeys(KEY_WHEEL_UP, "n", false)
     end, { silent = true, desc = "SuperCsv: Hover Scroll Up" })
   end
 

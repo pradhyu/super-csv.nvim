@@ -23,6 +23,7 @@ if ffi_ok then
       int sqlite3_column_count(sqlite3_stmt *pStmt);
       const char *sqlite3_column_name(sqlite3_stmt *pStmt, int N);
       const unsigned char *sqlite3_column_text(sqlite3_stmt *pStmt, int iCol);
+      int sqlite3_column_bytes(sqlite3_stmt *pStmt, int iCol);
       long long sqlite3_column_int64(sqlite3_stmt *pStmt, int iCol);
       double sqlite3_column_double(sqlite3_stmt *pStmt, int iCol);
       int sqlite3_column_type(sqlite3_stmt *pStmt, int iCol);
@@ -272,8 +273,8 @@ CREATE VIEW csv AS SELECT %s FROM csv_data;
 
   -- For small files (< 2MB), import synchronously so SQLite is ready immediately on first frame!
   if (session.file_size or 0) < 2 * 1024 * 1024 then
-    if has_comments and sqlite_lib then
-      -- Fast in-process FFI bulk insert (< 2ms, skips comments & preserves RFC 4180 parsing)
+    if sqlite_lib then
+      -- Fast in-process FFI prepared-statement bulk insert (< 2ms, zero subprocess spawn, preserves RFC 4180 & comments)
       local parser = require("super-csv.engine.parser")
       if not session.eof_reached then
         parser.load_next_batch(session, 1000000)
@@ -290,9 +291,16 @@ CREATE VIEW csv AS SELECT %s FROM csv_data;
         local ppStmt = ffi.new("sqlite3_stmt*[1]")
         if sqlite_lib.sqlite3_prepare_v2(db, ins_sql, #ins_sql, ppStmt, nil) == SQLITE_OK then
           local stmt = ppStmt[0]
+          local num_cols = session.num_cols
           for _, r in ipairs(session.preview_rows or {}) do
-            for c = 1, session.num_cols do
-              local s = tostring(r.cells[c] or "")
+            local cells = r.cells
+            for c = 1, num_cols do
+              local s = cells[c]
+              if s == nil then
+                s = ""
+              elseif type(s) ~= "string" then
+                s = tostring(s)
+              end
               sqlite_lib.sqlite3_bind_text(stmt, c, s, #s, SQLITE_TRANSIENT)
             end
             sqlite_lib.sqlite3_step(stmt)
@@ -301,11 +309,21 @@ CREATE VIEW csv AS SELECT %s FROM csv_data;
           sqlite_lib.sqlite3_finalize(stmt)
         end
         M.exec(db, "COMMIT;")
-        M.close_db(db)
+        -- Keep db handle open directly instead of closing & immediately reopening!
+        session.db = db
+        session.total_rows = #(session.preview_rows or {})
+        session.filtered_rows = session.total_rows
+        session.sqlite_ready = true
+        session.batch_cache = nil
+        session.stats_cache = {}
+        session.fast_stats_cache = {}
+        if on_ready then
+          vim.schedule(on_ready)
+        end
+        return
       end
-    else
-      vim.fn.system({ "sqlite3", db_path }, import_script)
     end
+    vim.fn.system({ "sqlite3", db_path }, import_script)
     finalize_open()
   else
     session.sqlite_indexing = true
@@ -438,11 +456,15 @@ end
 
 --- Helper: execute a batch query for rows in [start_row_1 .. start_row_1 + batch_len - 1]
 local function query_row_batch(session, where_sql, order_sql, start_row_1, batch_len)
-  local cols = { "rowid" }
-  for c = 1, session.num_cols do
-    cols[c + 1] = "c" .. c
+  local col_list = session._col_list_sql
+  if not col_list then
+    local cols = { "rowid" }
+    for c = 1, session.num_cols do
+      cols[c + 1] = "c" .. c
+    end
+    col_list = table.concat(cols, ",")
+    session._col_list_sql = col_list
   end
-  local col_list = table.concat(cols, ",")
   local is_unfiltered = (where_sql == "")
   local is_default_sort = (not session.sort or not session.sort.col_idx)
   local has_deletes = (session.deleted_rowids and next(session.deleted_rowids) ~= nil)
@@ -470,9 +492,37 @@ local function query_row_batch(session, where_sql, order_sql, start_row_1, batch
     )
   end
 
+  -- Fast direct FFI row scan into { rowid, cells } (skips intermediate M.query row table & col_name extraction)
+  local num_cols = session.num_cols
+  if sqlite_lib and session.db then
+    local ppStmt = ffi.new("sqlite3_stmt*[1]")
+    if sqlite_lib.sqlite3_prepare_v2(session.db, sql, #sql, ppStmt, nil) == SQLITE_OK then
+      local stmt = ppStmt[0]
+      local result = {}
+      local r_idx = 0
+      while sqlite_lib.sqlite3_step(stmt) == SQLITE_ROW do
+        r_idx = r_idx + 1
+        local rowid_ptr = sqlite_lib.sqlite3_column_text(stmt, 0)
+        local rowid = rowid_ptr ~= nil and tonumber(ffi.string(rowid_ptr)) or 0
+        local cells = {}
+        for c = 1, num_cols do
+          local txt = sqlite_lib.sqlite3_column_text(stmt, c)
+          if txt ~= nil then
+            local nbytes = sqlite_lib.sqlite3_column_bytes(stmt, c)
+            cells[c] = ffi.string(txt, nbytes)
+          else
+            cells[c] = ""
+          end
+        end
+        result[r_idx] = { rowid = rowid, cells = cells }
+      end
+      sqlite_lib.sqlite3_finalize(stmt)
+      return result
+    end
+  end
+
   local raw_rows = M.query(session.db, sql) or {}
   local result = {}
-  local num_cols = session.num_cols
   for i, r in ipairs(raw_rows) do
     local rowid = tonumber(r[1]) or 0
     local cells = {}
@@ -656,6 +706,9 @@ function M.get_fast_column_stats(session, col_idx)
   local str_min, str_max = nil, nil
   local num_cnt = 0
 
+  local col_type = session.types[col_idx]
+  local try_numeric = (col_type ~= "date" and col_type ~= "bool" and col_type ~= "tbl" and col_type ~= "arr")
+
   for _, r in ipairs(rows) do
     local v = (r.cells and r.cells[col_idx]) or ""
     if v == "" or v == "null" or v == "NULL" then
@@ -667,12 +720,18 @@ function M.get_fast_column_stats(session, col_idx)
       end
       if not str_min or v < str_min then str_min = v end
       if not str_max or v > str_max then str_max = v end
-      local n = tonumber((v:gsub("^%$", ""):gsub(",", "")))
-      if n then
-        num_cnt = num_cnt + 1
-        sum = sum + n
-        if not min_v or n < min_v then min_v = n end
-        if not max_v or n > max_v then max_v = n end
+      if try_numeric then
+        local b1 = string.byte(v, 1)
+        -- Fast byte check: only parse numeric if starts with 0-9, '-', '+', '.', or '$'
+        if (b1 >= 48 and b1 <= 57) or b1 == 45 or b1 == 43 or b1 == 46 or b1 == 36 then
+          local n = tonumber(v) or tonumber((v:gsub("^%$", ""):gsub(",", "")))
+          if n then
+            num_cnt = num_cnt + 1
+            sum = sum + n
+            if not min_v or n < min_v then min_v = n end
+            if not max_v or n > max_v then max_v = n end
+          end
+        end
       end
     end
   end
@@ -847,9 +906,13 @@ function M.update_cell(session, rowid, col_idx, new_val, record_undo)
     end
     local sql = string.format("UPDATE csv_data SET c%d = ? WHERE rowid = ?;", col_idx)
     M.query(session.db, sql, { new_val, rowid })
-    session.stats_cache = {}
+    if session.stats_cache then
+      session.stats_cache[col_idx] = nil
+    end
   end
-  session.fast_stats_cache = {}
+  if session.fast_stats_cache then
+    session.fast_stats_cache[col_idx] = nil
+  end
 
   session.modified_cells = session.modified_cells or {}
   session.modified_cells[rowid] = session.modified_cells[rowid] or {}

@@ -2,8 +2,14 @@ local M = {}
 
 local uv = vim.uv or vim.loop
 
+local excel_col_cache = {}
+
 --- Convert 1-based column index to Excel column letters (1 -> A, 26 -> Z, 27 -> AA, 100 -> CV)
 function M.col_to_excel(idx)
+  local cached = excel_col_cache[idx]
+  if cached then
+    return cached
+  end
   local s = ""
   local n = idx
   while n > 0 do
@@ -11,7 +17,43 @@ function M.col_to_excel(idx)
     s = string.char(65 + rem) .. s
     n = math.floor((n - 1) / 26)
   end
+  if idx and idx > 0 and idx <= 2048 then
+    excel_col_cache[idx] = s
+  end
   return s
+end
+
+local _cfg_mod = nil
+local _cached_cchar_ref = nil
+local _cached_cchar_pats = nil
+local _cached_cchar_first_bytes = nil
+
+local function get_comment_patterns()
+  if not _cfg_mod then
+    _cfg_mod = require("super-csv.config")
+  end
+  local cchar = _cfg_mod.get_csv_comment_char()
+  if cchar == _cached_cchar_ref and _cached_cchar_pats ~= nil then
+    return _cached_cchar_pats, _cached_cchar_first_bytes
+  end
+  _cached_cchar_ref = cchar
+  local pats = {}
+  local fbytes = {}
+  if type(cchar) == "table" then
+    for _, p in ipairs(cchar) do
+      if type(p) == "string" and p ~= "" then
+        table.insert(pats, "^%s*" .. vim.pesc(p))
+        fbytes[string.byte(p, 1)] = true
+      end
+    end
+  elseif cchar and cchar ~= "" then
+    local s = tostring(cchar)
+    table.insert(pats, "^%s*" .. vim.pesc(s))
+    fbytes[string.byte(s, 1)] = true
+  end
+  _cached_cchar_pats = pats
+  _cached_cchar_first_bytes = fbytes
+  return pats, fbytes
 end
 
 --- Check if a CSV line is a comment line (starts with configured `comment_char`, default `#`, after optional whitespace)
@@ -19,20 +61,21 @@ function M.is_comment_line(line)
   if not line or line == "" then
     return false
   end
-  local cfg = require("super-csv.config")
-  local cchar = cfg.get_csv_comment_char()
-  if type(cchar) == "table" then
-    for _, p in ipairs(cchar) do
-      if type(p) == "string" and p ~= "" and line:match("^%s*" .. vim.pesc(p)) ~= nil then
-        return true
-      end
+  local pats, fbytes = get_comment_patterns()
+  if #pats == 0 then
+    return false
+  end
+  -- Fast leading-byte check skips regex for >99% of data lines
+  local b1 = string.byte(line, 1)
+  if b1 ~= 32 and b1 ~= 9 and not fbytes[b1] then
+    return false
+  end
+  for i = 1, #pats do
+    if line:find(pats[i]) ~= nil then
+      return true
     end
-    return false
   end
-  if not cchar or cchar == "" then
-    return false
-  end
-  return line:match("^%s*" .. vim.pesc(tostring(cchar))) ~= nil
+  return false
 end
 
 --- Detect delimiter (',', '\t', '|', ';') from sample text (skipping leading `#` comment lines)
@@ -72,7 +115,7 @@ function M.parse_line(line, delim)
   delim = delim or ","
   local fields = {}
   local len = #line
-  if len > 0 and line:sub(len, len) == "\r" then
+  if len > 0 and string.byte(line, len) == 13 then
     line = line:sub(1, len - 1)
     len = len - 1
   end
@@ -85,25 +128,35 @@ function M.parse_line(line, delim)
   while i <= len do
     local b = string.byte(line, i)
     if b == quote_byte then
-      -- Quoted field
-      local chars = {}
+      -- Quoted field: slice contiguous runs with line:sub (zero per-byte table allocs)
       i = i + 1
+      local run_start = i
+      local chunks = nil
       while i <= len do
-        local cb = string.byte(line, i)
-        if cb == quote_byte then
+        if string.byte(line, i) == quote_byte then
           if i + 1 <= len and string.byte(line, i + 1) == quote_byte then
-            table.insert(chars, '"')
+            chunks = chunks or {}
+            table.insert(chunks, line:sub(run_start, i))
             i = i + 2
+            run_start = i
           else
-            i = i + 1
             break
           end
         else
-          table.insert(chars, string.char(cb))
           i = i + 1
         end
       end
-      fields[field_idx] = table.concat(chars)
+      if chunks then
+        if run_start < i then
+          table.insert(chunks, line:sub(run_start, i - 1))
+        end
+        fields[field_idx] = table.concat(chunks)
+      else
+        fields[field_idx] = line:sub(run_start, i - 1)
+      end
+      if i <= len and string.byte(line, i) == quote_byte then
+        i = i + 1
+      end
       field_idx = field_idx + 1
       -- Skip to next delimiter
       while i <= len and string.byte(line, i) ~= delim_byte do
@@ -140,13 +193,20 @@ function M.parse_line(line, delim)
   return fields
 end
 
+local encode_pat_cache = {}
+
 --- Encode an array of values into an RFC 4180 CSV line
 function M.encode_line(values, delim)
   delim = delim or ","
+  local pat = encode_pat_cache[delim]
+  if not pat then
+    pat = '["\r\n' .. vim.pesc(delim) .. "]"
+    encode_pat_cache[delim] = pat
+  end
   local out = {}
   for i = 1, #values do
     local s = tostring(values[i] == nil and "" or values[i])
-    if s:find('["\r\n' .. vim.pesc(delim) .. "]") then
+    if s:find(pat) then
       out[i] = '"' .. s:gsub('"', '""') .. '"'
     else
       out[i] = s
