@@ -778,11 +778,45 @@ function M.open_comments_viewer(session)
   vim.keymap.set("n", "<Esc>", close_modal, { buffer = buf, nowait = true })
 end
 
---- 8. Keyboard Shortcuts & Commands Help Modal (`?` / `g?` / `<F1>` / `:SuperCsv help`)
+local help_augroup = vim.api.nvim_create_augroup("SuperCsvHelpColors", { clear = true })
+
+local function help_hl_fg(name, fallback)
+  local ok, h = pcall(vim.api.nvim_get_hl, 0, { name = name, link = false })
+  return (ok and h and h.fg) or fallback
+end
+
+local function setup_help_highlights()
+  local sec_colors = {
+    help_hl_fg("DiagnosticInfo", 0x78a9ff),
+    help_hl_fg("DiagnosticOk", 0x25be6a),
+    help_hl_fg("DiagnosticWarn", 0xe0af68),
+    help_hl_fg("DiagnosticError", 0xee5396),
+    help_hl_fg("DiagnosticHint", 0x3ddbd9),
+    help_hl_fg("Keyword", 0xbe95ff),
+  }
+  pcall(vim.api.nvim_set_hl, 0, "SuperCsvHelpTitle", { fg = help_hl_fg("Title", 0x8cb6ff), bold = true })
+  pcall(vim.api.nvim_set_hl, 0, "SuperCsvHelpSubtitle", { fg = help_hl_fg("DiagnosticOk", 0x25be6a), italic = true })
+  pcall(vim.api.nvim_set_hl, 0, "SuperCsvHelpRule", { fg = help_hl_fg("FloatBorder", help_hl_fg("Comment", 0x6e6f70)) })
+  for idx, fg in ipairs(sec_colors) do
+    pcall(vim.api.nvim_set_hl, 0, "SuperCsvHelpSec" .. idx, { fg = fg, bold = true })
+  end
+  pcall(vim.api.nvim_set_hl, 0, "SuperCsvHelpKey", { fg = help_hl_fg("Identifier", 0x33b1ff), bold = true })
+  pcall(vim.api.nvim_set_hl, 0, "SuperCsvHelpSpecialKey", { fg = help_hl_fg("Constant", 0x5ae0df), bold = true })
+  pcall(vim.api.nvim_set_hl, 0, "SuperCsvHelpCmd", { fg = help_hl_fg("Keyword", 0xbe95ff), bold = true })
+  pcall(vim.api.nvim_set_hl, 0, "SuperCsvHelpNote", { fg = help_hl_fg("Comment", 0x8890a0), italic = true })
+end
+
+vim.api.nvim_create_autocmd("ColorScheme", {
+  group = help_augroup,
+  callback = setup_help_highlights,
+})
+
+--- 8. Keyboard Shortcuts & Commands Help Modal (`?` / `g?` / `<F1>` / `<leader>c?` / `:SuperCsv help`)
 function M.open_help(_session)
+  setup_help_highlights()
   local lines = {
     " 󰈛 SuperCsv.nvim — Keyboard Shortcuts & Commands Reference",
-    " Press [q], [?], or [<Esc>] to close this window",
+    " Press [q], [?], or [<Esc>] to close this window  │  [j / k] Scroll",
     string.rep("─", 86),
     " 💬 CSV COMMENTS (#)",
     "   c / # / z / za     │ Toggle (Show / Hide) collapsible # comments panel at top",
@@ -830,19 +864,86 @@ function M.open_help(_session)
     " ✏️ EDITING, UNDO/REDO & SAVING",
     "   i / <CR> / <F2>    │ Edit active cell        o / dd          │ Insert / Delete row",
     "   yy / Y             │ Yank cell / Row as JSON u / <C-r>       │ Undo / Redo edit",
-    "   <leader>cw / :w    │ Save edits to CSV file  ? / :SuperCsv ? │ Show this Help modal",
+    "   <leader>cw / :w    │ Save edits to CSV file  ? / <leader>c?  │ Show this Help modal",
   }
 
-  local buf, win = create_float("SuperCsv Shortcuts & Help (?)", 88, math.min(vim.o.lines - 4, #lines), true)
+  local buf, win = create_float(" 󰈛 SuperCsv Shortcuts & Help (?) ", 88, math.min(vim.o.lines - 4, #lines), true)
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
 
-  vim.api.nvim_buf_add_highlight(buf, modal_ns, "SuperCsvHeaderBanner", 0, 0, -1)
-  vim.api.nvim_buf_add_highlight(buf, modal_ns, "SuperCsvFooterCell", 1, 0, -1)
-  for idx, l in ipairs(lines) do
-    if l:match("^ 💬") or l:match("^ 🧭") or l:match("^ 󰈲") or l:match("^ 📊") or l:match("^ 🔒") or l:match("^ ✏️") then
-      vim.api.nvim_buf_add_highlight(buf, modal_ns, "SuperCsvHeaderNormal", idx - 1, 0, -1)
+  local function mark(row0, cs, ce, hl)
+    if ce > cs then
+      pcall(vim.api.nvim_buf_set_extmark, buf, modal_ns, row0, cs, { end_col = ce, hl_group = hl })
+    end
+  end
+
+  local function highlight_keys_span(row0, line, cs, ce)
+    mark(row0, cs, ce, "SuperCsvHelpKey")
+    local seg = line:sub(cs + 1, ce)
+    local p = 1
+    while true do
+      local s, e = seg:find("<[^>]+>", p)
+      if not s then break end
+      mark(row0, cs + s - 1, cs + e, "SuperCsvHelpSpecialKey")
+      p = e + 1
+    end
+    p = 1
+    while true do
+      local s, e = seg:find(" / ", p, true)
+      if not s then break end
+      mark(row0, cs + s - 1, cs + e, "SuperCsvHelpRule")
+      p = e + 1
+    end
+    local cmd_s, cmd_e = seg:find(":[%w_%-%?]+")
+    if cmd_s then
+      mark(row0, cs + cmd_s - 1, cs + cmd_e, "SuperCsvHelpCmd")
+    end
+  end
+
+  mark(0, 0, #lines[1], "SuperCsvHelpTitle")
+  mark(1, 0, #lines[2], "SuperCsvHelpSubtitle")
+
+  local sec_idx = 0
+  for idx = 3, #lines do
+    local l = lines[idx]
+    local r0 = idx - 1
+    if l:match("^─+$") then
+      mark(r0, 0, #l, "SuperCsvHelpRule")
+    elseif l:match("^ 💬") or l:match("^ 🧭") or l:match("^ 󰈲") or l:match("^ 📊") or l:match("^ 🔒") or l:match("^ 🔤") or l:match("^ ✏️") then
+      sec_idx = (sec_idx % 6) + 1
+      mark(r0, 0, #l, "SuperCsvHelpSec" .. sec_idx)
+    else
+      -- Highlight separator pipes, left key column, optional right key column, and parenthetical notes
+      local pipe1_s, pipe1_e = l:find("│", 1, true)
+      if pipe1_s then
+        highlight_keys_span(r0, l, 3, pipe1_s - 1)
+        mark(r0, pipe1_s - 1, pipe1_e, "SuperCsvHelpRule")
+        local pipe2_s, pipe2_e = l:find("│", pipe1_e + 1, true)
+        if pipe2_s then
+          mark(r0, pipe2_s - 1, pipe2_e, "SuperCsvHelpRule")
+          -- Second key column sits between two spaces after first desc and pipe2
+          local right_key_start = l:find("  %S", pipe1_e + 10)
+          if right_key_start and right_key_start < pipe2_s - 1 then
+            highlight_keys_span(r0, l, right_key_start + 1, pipe2_s - 1)
+          end
+        end
+      end
+      -- Highlight [bracket] tags and (parenthetical) notes
+      local p = 1
+      while true do
+        local s, e = l:find("%[[^%]]+%]", p)
+        if not s then break end
+        mark(r0, s - 1, e, "SuperCsvHelpSpecialKey")
+        p = e + 1
+      end
+      p = 1
+      while true do
+        local s, e = l:find("%b()", p)
+        if not s then break end
+        mark(r0, s - 1, e, "SuperCsvHelpNote")
+        p = e + 1
+      end
     end
   end
 

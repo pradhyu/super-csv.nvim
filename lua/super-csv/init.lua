@@ -581,10 +581,11 @@ local function attach_keymaps(session)
   map("g#", function() modals.open_comments_viewer(session) end, "Open Scrollable CSV Comments Inspector")
   map("<leader>c#", function() modals.open_comments_viewer(session) end, "Open Scrollable CSV Comments Inspector")
 
-  -- 5c. Help & Shortcuts Reference (`?`, `g?`, `<F1>`, `<leader>ch`)
+  -- 5c. Help & Shortcuts Reference (`?`, `g?`, `<F1>`, `<leader>c?`, `<leader>ch`)
   map("?", function() modals.open_help(session) end, "Show Keyboard Shortcuts & Help")
   map("g?", function() modals.open_help(session) end, "Show Keyboard Shortcuts & Help")
   map("<F1>", function() modals.open_help(session) end, "Show Keyboard Shortcuts & Help")
+  map("<leader>c?", function() modals.open_help(session) end, "Show Keyboard Shortcuts & Help")
   map("<leader>ch", function() modals.open_help(session) end, "Show Keyboard Shortcuts & Help")
 
   map("+", function()
